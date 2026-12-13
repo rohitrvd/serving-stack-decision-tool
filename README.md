@@ -2,11 +2,13 @@
 
 A single-file interactive page that recommends an LLM serving stack (engine, orchestration, runtime configuration) for a workload, and explains the reasoning.
 
+**[Live demo](https://rohitrvd.github.io/serving-stack-decision-tool/)**
+
 **Scores are the author's judgment, not benchmarks.** Use it to structure a decision, then benchmark on your own traffic.
 
 ## Use it
 
-Download `serving-stack-decision-tool.html` and open it in a browser. There is no backend and nothing to install, and your inputs are not sent anywhere.
+Open the [live demo](https://rohitrvd.github.io/serving-stack-decision-tool/), or download `serving-stack-decision-tool.html` and open it in a browser. There is no backend and nothing to install, and your inputs are not sent anywhere.
 
 Start from one of the presets (illustrative scenarios, not real data) or answer the intake questions. Unchanged fields are labelled "assumed".
 
