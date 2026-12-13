@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Serving Stack Decision Tool</title>
+
+<!-- =====================================================================
+     RULE TABLE - edit this JSON to update the tool. No code changes needed.
+     Scores are 0-10 and are the AUTHOR'S JUDGMENT, not benchmarks.
+     "if" conditions: {"f":"field","op":"eq|ne|in|gte|lte","v":value}
+     Lists of conditions are AND-ed. {"any":[...]} is OR.
+     Fields = answer ids plus derived: replicas, devices, nvidia, walls.first
+     ===================================================================== -->
+<script type="application/json" id="rules">
+{
+ "meta": {"rulesVersion":"2026.12.12","lastVerified":"2026-12-12","tossUpPct":10},
+
+ "presets": {
+  "support":{"group":"Chat and assistants","label":"Customer support chatbot","set":{"total":8,"active":8,"accel":"l40s","devices":4,"interconnect":"pcie","concurrency":100,"arrival":"spiky","inTok":1500,"outTok":300,"reuse":50,"ttft":800,"tps":25,"context":16000}},
+  "rag":{"group":"Documents and data","label":"Enterprise RAG / document summarisation","set":{"workload":"rag","inTok":12000,"outTok":500,"reuse":20,"context":128000,"concurrency":64,"accel":"h200","ttft":3000,"team":"k8s","compliance":"residency"}},
+  "coding":{"group":"Agents and code","label":"Coding agent platform (large MoE)","set":{"arch":"moe","total":671,"active":37,"workload":"agent","inTok":20000,"outTok":800,"reuse":75,"context":128000,"concurrency":200,"accel":"h200","nodes":4,"ttft":2000,"tps":30,"structured":"yes","team":"platform"}},
+  "reasoning":{"group":"Chat and assistants","label":"Reasoning / long-answer generation","set":{"workload":"decode","inTok":1000,"outTok":6000,"reuse":10,"concurrency":100,"accel":"b200","tps":40,"ttft":2000,"team":"k8s"}},
+  "batch":{"group":"Batch","label":"Overnight batch processing","set":{"workload":"rag","slaMode":"batch","inTok":6000,"outTok":400,"reuse":30,"concurrency":300,"coldstart":"relaxed","team":"k8s"}},
+  "startup":{"group":"Constrained environments","label":"Small team, no GPU operations","set":{"team":"api","concurrency":10,"arrival":"spiky","structured":"yes","coldstart":"strict"}},
+  "airgap":{"group":"Constrained environments","label":"Regulated, air-gapped (AMD)","set":{"accel":"mi300x","compliance":"airgap","workload":"rag","inTok":8000,"reuse":40,"concurrency":48,"ttft":2500}},
+  "laptop":{"group":"Constrained environments","label":"Local / edge assistant","set":{"total":8,"active":8,"precision":"int4","accel":"consumer","devices":1,"concurrency":2,"inTok":2000,"outTok":500,"tps":15,"context":8000}},
+  "internal":{"group":"Chat and assistants","label":"Internal company assistant","set":{"total":32,"active":32,"devices":4,"concurrency":24,"arrival":"spiky","inTok":3000,"outTok":500,"reuse":50,"ttft":2000,"tps":20,"compliance":"residency"}},
+  "lora":{"group":"Chat and assistants","label":"Multi-tenant SaaS with per-customer LoRA","set":{"total":8,"active":8,"accel":"l40s","devices":4,"interconnect":"pcie","concurrency":80,"inTok":1500,"outTok":300,"reuse":40,"lora":"many","weights":"private","team":"k8s","context":16000}},
+  "extract":{"group":"Documents and data","label":"Structured extraction (documents to JSON)","set":{"workload":"rag","slaMode":"batch","total":32,"active":32,"devices":4,"inTok":5000,"outTok":300,"reuse":35,"structured":"yes","concurrency":128}},
+  "longctx":{"group":"Documents and data","label":"Long-context analysis (contracts, codebases)","set":{"workload":"rag","inTok":150000,"outTok":2000,"context":200000,"reuse":30,"concurrency":8,"accel":"h200","ttft":30000,"tps":20}},
+  "vision":{"group":"Documents and data","label":"Document and image understanding (rough)","set":{"multimodal":"yes","total":32,"active":32,"devices":4,"inTok":4000,"outTok":500,"reuse":15,"concurrency":32,"ttft":3000,"structured":"yes"}},
+  "autocomplete":{"group":"Agents and code","label":"Code autocomplete in an IDE","set":{"total":8,"active":8,"accel":"h100","inTok":3000,"outTok":50,"reuse":60,"concurrency":64,"arrival":"spiky","ttft":300,"tps":50,"context":16000}},
+  "moderation":{"group":"Batch","label":"Content moderation / classification","set":{"workload":"rag","slaMode":"batch","total":8,"active":8,"accel":"l40s","devices":4,"interconnect":"pcie","inTok":1500,"outTok":10,"reuse":70,"concurrency":256,"context":8000,"structured":"yes"}}
+ },
+
+ "hardware": {
+  "h100":   {"label":"NVIDIA H100 SXM","vram":80,"bw":3.35,"tflops":989,"family":"nvidia","fp8":true,"fp4":false},
+  "h200":   {"label":"NVIDIA H200","vram":141,"bw":4.8,"tflops":989,"family":"nvidia","fp8":true,"fp4":false},
+  "b200":   {"label":"NVIDIA B200","vram":180,"bw":7.7,"tflops":1800,"family":"nvidia","fp8":true,"fp4":true},
+  "l40s":   {"label":"NVIDIA L40S","vram":48,"bw":0.86,"tflops":362,"family":"nvidia","fp8":true,"fp4":false},
+  "l4":     {"label":"NVIDIA L4","vram":24,"bw":0.30,"tflops":121,"family":"nvidia","fp8":true,"fp4":false},
+  "a100":   {"label":"NVIDIA A100 80GB","vram":80,"bw":2.0,"tflops":312,"family":"nvidia","fp8":false,"fp4":false},
+  "mi300x": {"label":"AMD MI300X","vram":192,"bw":5.3,"tflops":1300,"family":"amd","fp8":true,"fp4":false},
+  "tpu":    {"label":"Google TPU (v5p-class)","vram":95,"bw":2.7,"tflops":460,"family":"tpu","fp8":false,"fp4":false},
+  "consumer":{"label":"Consumer GPU (24 GB class)","vram":24,"bw":1.0,"tflops":300,"family":"consumer","fp8":false,"fp4":false},
+  "cpu":    {"label":"CPU / edge (incl. unified memory)","vram":64,"bw":0.15,"tflops":3,"family":"cpu","fp8":false,"fp4":false}
+ },
+ "physics": {"prefillEfficiency":0.5,"decodeBwEfficiency":0.6,"usableVram":0.9,"spikyPeakFactor":2.0,"bytesPerParam":{"bf16":2,"fp8":1,"fp4":0.5,"int4":0.55},"kvBytesFactor":{"bf16":1,"fp8":0.5},"multimodalOverheadGB":5},
+
+ "criteria": {
+  "prefill":   {"label":"Prefill-heavy throughput","w":1},
+  "decode":    {"label":"Decode throughput / per-user speed","w":1},
+  "kv":        {"label":"KV capacity efficiency","w":1},
+  "prefix":    {"label":"Prefix reuse","w":0.5},
+  "moe":       {"label":"MoE / expert parallel","w":0.2},
+  "multimodal":{"label":"Multimodal","w":0.1},
+  "lora":      {"label":"Multi-LoRA","w":0.1},
+  "structured":{"label":"Structured output / tools","w":0.2},
+  "scale":     {"label":"Multi-node scale-out","w":0.3},
+  "ecosystem": {"label":"Model and hardware breadth","w":1},
+  "ops":       {"label":"Operational simplicity","w":1},
+  "portability":{"label":"Portability (low lock-in)","w":0.6},
+  "coldstart": {"label":"Cold start / elasticity","w":0.2},
+  "compliance":{"label":"Data control","w":0.3}
+ },
+ "weightRules": [
+  {"if":[{"f":"workload","op":"eq","v":"rag"}],"add":{"prefill":1.5,"kv":0.3}},
+  {"if":[{"f":"workload","op":"eq","v":"decode"}],"add":{"decode":1.5}},
+  {"if":[{"f":"workload","op":"eq","v":"agent"}],"add":{"prefix":1.8,"structured":0.5,"kv":0.5}},
+  {"if":[{"f":"reuse","op":"gte","v":50}],"add":{"prefix":1}},
+  {"if":[{"f":"arch","op":"eq","v":"moe"}],"add":{"moe":1.5}},
+  {"if":[{"f":"multimodal","op":"eq","v":"yes"}],"add":{"multimodal":1.2}},
+  {"if":[{"f":"lora","op":"ne","v":"none"}],"add":{"lora":1.2}},
+  {"if":[{"f":"structured","op":"eq","v":"yes"}],"add":{"structured":0.8}},
+  {"if":[{"f":"nodes","op":"gte","v":2}],"add":{"scale":1.5}},
+  {"if":[{"f":"team","op":"eq","v":"api"}],"add":{"ops":4,"coldstart":0.5}},
+  {"if":[{"f":"team","op":"eq","v":"single"}],"add":{"ops":1}},
+  {"if":[{"f":"team","op":"in","v":["k8s","platform"]}],"add":{"ops":-0.5,"scale":0.5}},
+  {"if":[{"f":"coldstart","op":"eq","v":"strict"}],"add":{"coldstart":1.5}},
+  {"if":[{"f":"compliance","op":"ne","v":"none"}],"add":{"compliance":2}},
+  {"if":[{"f":"arrival","op":"eq","v":"spiky"}],"add":{"coldstart":0.8}},
+  {"if":[{"f":"slaMode","op":"eq","v":"batch"}],"add":{"prefill":0.5,"decode":0.5,"kv":0.5,"coldstart":-0.2}}
+ ],
+
+ "engines": {
+  "vllm": {"traits":{"Attention kernels": "Pluggable backends incl. FlashAttention and FlashInfer (unverified this review)", "FP8 / FP4": "FP8 and NVFP4 KV dtypes listed (docs page partly read)", "Prefix caching": "Hash-based block reuse on PagedAttention"},
+   "name":"vLLM","version":"0.35.0 (8 Dec 2026)","docs":"https://docs.vllm.ai/en/stable/cli/serve/","lock":"Low: Apache-2.0, broad hardware.",
+   "scores":{"prefill":8,"decode":8,"kv":8,"prefix":7.5,"moe":8,"multimodal":8.5,"lora":8.5,"structured":8,"scale":8,"ecosystem":9.5,"ops":6.5,"portability":9,"coldstart":4,"compliance":9},
+   "reasons":{"ecosystem":"Broadest model and hardware coverage of the self-hosted options","prefix":"Automatic hash-based prefix caching on PagedAttention blocks","lora":"Mature multi-LoRA serving","ops":"One-command server, but tuning and frequent upgrades are yours","portability":"Runs on NVIDIA, AMD, Intel, CPU; easy to leave","coldstart":"Loading weights and warm-up take minutes for large models"},
+   "risk":"Fast release cadence with breaking changes (0.35.0 removed several flags; more removals announced for 0.37.0)."},
+  "sglang": {"traits":{"Attention kernels": "FlashInfer and other backends (release notes name backend values)", "FP8 / FP4": "fp8, mxfp8, mxfp4, modelopt_fp4 quantization; fp8 and nvfp4 KV (documented)", "Prefix caching": "RadixAttention (radix tree)"},
+   "name":"SGLang","version":"1.0.0 (4 Dec 2026)","docs":"https://docs.sglang.io/advanced_features/server_arguments.html","lock":"Low: Apache-2.0.",
+   "scores":{"prefill":8,"decode":8.5,"kv":8.5,"prefix":9.5,"moe":9,"multimodal":8,"lora":7,"structured":8.5,"scale":8.5,"ecosystem":8,"ops":6,"portability":8.5,"coldstart":4,"compliance":9},
+   "reasons":{"prefix":"RadixAttention reuses shared prefixes across requests and branches","moe":"Strong large-MoE paths (DP attention, expert parallel)","structured":"Constrained decoding is a long-standing focus","ecosystem":"Narrower long tail of models and integrations than vLLM","ops":"Many tuning flags; 1.0 removed deprecated ones","coldstart":"Loading weights and warm-up take minutes for large models"},
+   "risk":"1.0.0 is days old: breaking changes from 0.5.x, and invalid settings now stop startup."},
+  "trtllm": {"traits":{"Attention kernels": "NVIDIA-optimized kernels (unverified this review)", "FP8 / FP4": "FP8 KV documented; NVFP4 KV marked prototype (partly read)", "Prefix caching": "KV block reuse (unverified this review)"},
+   "name":"TensorRT-LLM","version":"1.4 release notes (PyTorch backend)","docs":"https://nvidia.github.io/TensorRT-LLM/release-notes.html","lock":"High: NVIDIA GPUs only.",
+   "scores":{"prefill":9,"decode":9,"kv":8.5,"prefix":7.5,"moe":8.5,"multimodal":6.5,"lora":7,"structured":6.5,"scale":8.5,"ecosystem":5.5,"ops":4,"portability":3,"coldstart":4,"compliance":9},
+   "reasons":{"prefill":"NVIDIA-tuned kernels, especially on newest GPUs","decode":"NVIDIA-tuned kernels and FP8/FP4 paths","ecosystem":"Smaller model and community surface","ops":"More configuration and debugging expertise needed","portability":"NVIDIA-only","coldstart":"Loading weights and warm-up take minutes for large models"},
+   "risk":"Speed advantage is workload-specific; 1.3 removed the TensorRT engine backend, so older guides are wrong."},
+  "tgi": {"traits":{"Attention kernels": "Unverified", "FP8 / FP4": "Unverified; no further development", "Prefix caching": "Unverified"},
+   "name":"TGI (Text Generation Inference)","version":"archived 21 Mar 2026","docs":"https://github.com/huggingface/text-generation-inference","lock":"Migration required.",
+   "scores":{"prefill":6,"decode":6,"kv":6,"prefix":5,"moe":5,"multimodal":6,"lora":6,"structured":7,"scale":4,"ecosystem":4,"ops":6,"portability":6,"coldstart":4,"compliance":9},
+   "reasons":{"ecosystem":"No new models or features"},"risk":"Read-only repository: no security or model updates."},
+  "llamacpp": {"traits":{"Attention kernels": "ggml kernels, not FlashAttention/FlashInfer (author's judgment)", "FP8 / FP4": "GGUF integer quantization; no FP8/NVFP4 serving (author's judgment)", "Prefix caching": "Per-slot prompt cache (unverified)"},
+   "name":"llama.cpp / Ollama","version":"llama.cpp master; Ollama 0.40.22","docs":"https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md","lock":"Low: MIT, GGUF files.",
+   "scores":{"prefill":3,"decode":3.5,"kv":5,"prefix":4.5,"moe":4,"multimodal":6,"lora":4,"structured":6.5,"scale":1,"ecosystem":7.5,"ops":9,"portability":9.5,"coldstart":9,"compliance":10},
+   "reasons":{"ops":"Single binary; simplest to run","coldstart":"GGUF memory-maps and starts fast","decode":"Not built for high-concurrency batching","prefill":"Low batched prefill throughput","scale":"No production multi-node story","ecosystem":"Runs almost anywhere, including CPU and Apple Silicon"},
+   "risk":"Throughput falls far behind GPU batch servers as concurrency rises."},
+  "api": {"traits":{"Attention kernels": "Hidden by provider", "FP8 / FP4": "Hidden by provider; ask which is served", "Prefix caching": "Prompt caching varies by vendor (unverified)"},
+   "name":"Managed API (serverless or provisioned)","version":"vendor-specific","docs":"https://docs.aws.amazon.com/bedrock/latest/userguide/prov-throughput.html","lock":"Medium to high: vendor models, pricing, deprecation schedule.",
+   "scores":{"prefill":7,"decode":7,"kv":9,"prefix":6.5,"moe":8,"multimodal":8,"lora":4,"structured":7.5,"scale":9,"ecosystem":6,"ops":10,"portability":3,"coldstart":9,"compliance":4},
+   "reasons":{"ops":"No GPUs, drivers or upgrades to run","kv":"Capacity is the vendor's problem","scale":"Elastic without your own cluster","portability":"Lock-in: model catalogue, pricing, deprecations","compliance":"Data leaves your boundary; depends on contract and region","coldstart":"Serverless tiers hide model loading","lora":"Custom adapters often limited or unavailable"},
+   "risk":"Rate limits, latency variance, per-token cost at high steady volume, model retirement."}
+ },
+
+ "hard": [
+  {"engine":"tgi","if":[],"why":"Repository archived (read-only) since 21 Mar 2026; not a candidate for new deployments."},
+  {"engine":"trtllm","if":[{"f":"nvidia","op":"eq","v":false}],"why":"Hardware unsupported: TensorRT-LLM targets NVIDIA data-center GPUs."},
+  {"engine":"llamacpp","if":[{"f":"accel","op":"eq","v":"tpu"}],"why":"Hardware unsupported: no TPU backend."},
+  {"engine":"llamacpp","if":[{"f":"nodes","op":"gte","v":2}],"why":"Multi-node serving is not a production path (author's judgment)."},
+  {"engine":"llamacpp","if":[{"f":"concurrency","op":"gte","v":257}],"why":"Concurrency far beyond what it is designed for (author's judgment)."},
+  {"engine":"llamacpp","if":[{"f":"precision","op":"in","v":["fp8","fp4"]}],"why":"GGUF quantization does not provide FP8/NVFP4 serving (author's judgment). Use INT4 or BF16."},
+  {"engine":"vllm","if":[{"f":"precision","op":"eq","v":"fp4"},{"f":"fp4hw","op":"eq","v":false}],"why":"FP4 needs native FP4 hardware (Blackwell class) to pay off (author's judgment)."},
+  {"engine":"sglang","if":[{"f":"precision","op":"eq","v":"fp4"},{"f":"fp4hw","op":"eq","v":false}],"why":"FP4 needs native FP4 hardware (Blackwell class) to pay off (author's judgment)."},
+  {"engine":"trtllm","if":[{"f":"precision","op":"eq","v":"fp4"},{"f":"fp4hw","op":"eq","v":false}],"why":"FP4 needs native FP4 hardware (Blackwell class) to pay off (author's judgment)."},
+  {"engine":"api","if":[{"f":"compliance","op":"eq","v":"airgap"}],"why":"Compliance: air-gapped / on-prem-only rules out an external API."},
+  {"engine":"api","if":[{"f":"weights","op":"eq","v":"private"}],"why":"Model unsupported: private or heavily customised weights cannot be assumed to run on a shared API. Check vendor custom-model import."}
+ ],
+
+ "adjust": [
+  {"engine":"vllm","if":[{"f":"accel","op":"eq","v":"tpu"}],"pts":-8,"why":"TPU needs a plugin path; it is not on the main installation page."},
+  {"engine":"sglang","if":[{"f":"accel","op":"eq","v":"tpu"}],"pts":-6,"why":"TPU support ships as a separate build; maturity unverified."},
+  {"engine":"sglang","if":[{"f":"accel","op":"in","v":["cpu","consumer"]}],"pts":-6,"why":"Not its primary target hardware."},
+  {"engine":"vllm","if":[{"f":"accel","op":"eq","v":"cpu"}],"pts":-10,"why":"CPU backend exists but is not where it is strongest."},
+  {"engine":"trtllm","if":[{"f":"accel","op":"eq","v":"consumer"}],"pts":-15,"why":"Consumer GPUs are not a primary target (unverified)."},
+  {"engine":"trtllm","if":[{"f":"accel","op":"eq","v":"b200"}],"pts":4,"why":"Newest NVIDIA hardware tends to be tuned here first (author's judgment)."},
+  {"engine":"llamacpp","if":[{"f":"accel","op":"in","v":["cpu","consumer"]},{"f":"concurrency","op":"lte","v":16}],"pts":22,"why":"Small footprint and low concurrency is its home ground."},
+  {"engine":"llamacpp","if":[{"f":"nvidia","op":"eq","v":true},{"f":"accel","op":"ne","v":"consumer"}],"pts":-10,"why":"Leaves data-center GPU throughput unused."},
+  {"engine":"llamacpp","if":[{"f":"concurrency","op":"gte","v":33}],"pts":-20,"why":"Concurrency beyond its comfortable range."},
+  {"engine":"api","if":[{"f":"team","op":"eq","v":"api"}],"pts":8,"why":"Team has chosen not to operate inference infrastructure."},
+  {"engine":"api","if":[{"f":"arrival","op":"eq","v":"spiky"},{"f":"concurrency","op":"lte","v":32}],"pts":5,"why":"Spiky, small load leaves dedicated GPUs idle."},
+  {"engine":"api","if":[{"f":"compliance","op":"eq","v":"residency"}],"pts":-6,"why":"Residency must be met by vendor region and contract."},
+  {"engine":"api","if":[{"f":"concurrency","op":"gte","v":500},{"f":"arrival","op":"eq","v":"steady"}],"pts":-8,"why":"High steady volume usually favors owned or reserved capacity (depends on pricing)."}
+ ],
+
+ "evidence": [
+  {"topic":"vLLM","claim":"Latest release read: v0.35.0 (8 Dec). Removes some flags; deprecates legacy api_server for v0.37.0.","url":"https://github.com/vllm-project/vllm/releases","date":"2026-12-08","tag":"documented","read":true},
+  {"topic":"vLLM","claim":"Speculative decoding via --speculative-config JSON (eagle3, mtp, draft_model, ngram, suffix, dflash). Medusa not listed.","url":"https://docs.vllm.ai/en/stable/features/speculative_decoding/","date":"2026-11-22","tag":"documented","read":true},
+  {"topic":"vLLM","claim":"Hardware: NVIDIA, AMD ROCm, Intel XPU, Apple (vLLM-Metal), x86/ARM/Z CPU. TPU not on this page.","url":"https://docs.vllm.ai/en/stable/getting_started/installation/","date":"2026-05-11","tag":"documented","read":true},
+  {"topic":"vLLM","claim":"Some serve flags (--enable-prefix-caching, --enable-chunked-prefill, --kv-cache-dtype, parallelism and LoRA flags) were only partly readable when checked. Run `vllm serve --help`.","url":"https://docs.vllm.ai/en/stable/cli/serve/","date":"2026-12-08","tag":"documented","read":false},
+  {"topic":"vLLM","claim":"PagedAttention stores KV in non-contiguous blocks, cutting fragmentation and enabling sharing.","url":"https://arxiv.org/abs/2309.06180","date":"2023-09","tag":"documented","read":false},
+  {"topic":"SGLang","claim":"v1.0.0 released 4 Dec 2026 with breaking flag removals; stability policy within v1.x.","url":"https://www.lmsys.org/blog/2026-12-04-sglang-v1/","date":"2026-12-04","tag":"documented","read":true},
+  {"topic":"SGLang","claim":"Flags: --chunked-prefill-size, --tp-size, --pp-size, --kv-cache-dtype, --quantization, --disaggregation-mode, --disaggregation-transfer-backend.","url":"https://docs.sglang.io/advanced_features/server_arguments.html","date":"2026-12","tag":"documented","read":true},
+  {"topic":"SGLang","claim":"RadixAttention keeps KV in a radix tree for automatic prefix reuse.","url":"https://arxiv.org/abs/2312.07104","date":"2023-12","tag":"documented","read":false},
+  {"topic":"TensorRT-LLM","claim":"trtllm-serve uses underscore flags (--tp_size, --pp_size, --ep_size, --tool_parser, --config). TensorRT engine backend removed.","url":"https://nvidia.github.io/TensorRT-LLM/commands/trtllm-serve/trtllm-serve.html","date":"2026-12","tag":"documented","read":true},
+  {"topic":"TensorRT-LLM","claim":"Speculative decoding: Draft/Target, EAGLE 3, MTP, PARD, DFlash; NGram deprecated. Medusa not found.","url":"https://nvidia.github.io/TensorRT-LLM/features/speculative-decoding.html","date":"2026-12","tag":"documented","read":true},
+  {"topic":"TGI","claim":"Maintenance mode; repository archived 21 Mar 2026. README points to vLLM, SGLang, llama.cpp, MLX.","url":"https://github.com/huggingface/text-generation-inference","date":"2026-03-21","tag":"documented","read":true},
+  {"topic":"llama.cpp / Ollama","claim":"llama-server --spec-type includes draft-eagle3, draft-mtp, draft-simple, ngram-*.","url":"https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md","date":"2026-12","tag":"documented","read":true},
+  {"topic":"Orchestration","claim":"llm-d latest release read: v1.1.0 (7 Dec).","url":"https://github.com/llm-d/llm-d/releases","date":"2026-12-07","tag":"documented","read":true},
+  {"topic":"Orchestration","claim":"NVIDIA Dynamo latest release read: v1.7.1 (4 Dec).","url":"https://github.com/ai-dynamo/dynamo/releases","date":"2026-12-04","tag":"documented","read":true},
+  {"topic":"Orchestration","claim":"Gateway API Inference Extension latest release read: v1.6.2 (17 Sep). Secondary sources say the endpoint picker moved to llm-d.","url":"https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases","date":"2026-09-17","tag":"community-reported","read":true},
+  {"topic":"Physics","claim":"Disaggregating prefill and decode reduces interference between them and helps meet TTFT and ITL together.","url":"https://arxiv.org/abs/2401.09670","date":"2024-01","tag":"documented","read":false},
+  {"topic":"Physics","claim":"Chunked prefill bounds the stall a long prompt imposes on decoding requests.","url":"https://arxiv.org/abs/2403.02310","date":"2024-03","tag":"documented","read":false},
+  {"topic":"Physics","claim":"EAGLE-3 is a draft-head speculative method; gains depend on acceptance rate and shrink at high batch load.","url":"https://arxiv.org/abs/2503.01840","date":"2025-03","tag":"documented","read":false},
+  {"topic":"Physics","claim":"Medusa adds extra decoding heads for speculative decoding (research method; check engine support).","url":"https://arxiv.org/abs/2401.10774","date":"2024-01","tag":"documented","read":false},
+  {"topic":"Physics","claim":"FlashAttention reduces memory traffic in attention; engines rely on it or FlashInfer for kernels.","url":"https://arxiv.org/abs/2205.14135","date":"2022-05","tag":"documented","read":false},
+  {"topic":"Physics","claim":"Accelerator memory, bandwidth and TFLOPs values are rounded datasheet-style figures entered from memory. Confirm with vendor spec sheets.","url":"https://www.nvidia.com/en-us/data-center/h100/","date":"unverified","tag":"author's judgment","read":false},
+  {"topic":"Scoring","claim":"All 0-10 scores, weights, point adjustments, efficiency factors and KV-size heuristic are the author's judgment. No benchmark underlies them. Evidence here is thin.","url":"","date":"2026-12-12","tag":"author's judgment","read":false},
+  {"topic":"Managed API","claim":"Providers offer provisioned/reserved throughput tiers (AWS Bedrock shown as one example). Latency, limits and custom-model support vary by vendor: unverified.","url":"https://docs.aws.amazon.com/bedrock/latest/userguide/prov-throughput.html","date":"unverified","tag":"author's judgment","read":false}
+ ]
+}
+</script>
+
+<style>
+:root{--bg:#f6f6f3;--card:#fff;--ink:#14140f;--mute:#5e5d55;--line:#dddcd4;--acc:#2a78d6;--accbg:#e8f1fc;--warn:#8a5a00;--warnbg:#fdf0d3;--bad:#a42323;--badbg:#fbe7e7;--track:#ecebe4}
+@media(prefers-color-scheme:dark){:root{--bg:#121211;--card:#1b1b19;--ink:#f0efe8;--mute:#a9a89e;--line:#34342f;--acc:#3987e5;--accbg:#17283d;--warn:#f0c060;--warnbg:#38290a;--bad:#ff9a9a;--badbg:#3b1717;--track:#2a2a26}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,Segoe UI,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:12px;flex-wrap:wrap;align-items:baseline}
+h1{font-size:19px;margin:0}h2{font-size:16px;margin:0 0 8px}h3{font-size:14px;margin:14px 0 6px}
+main{display:grid;grid-template-columns:minmax(300px,380px) 1fr;gap:16px;padding:16px;max-width:1500px;margin:auto}
+@media(max-width:860px){main{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.mute{color:var(--mute)}a{color:var(--acc)}
+button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:7px;padding:5px 10px;cursor:pointer}
+button.on{background:var(--accbg);border-color:var(--acc)}
+input,select,textarea{font:inherit;width:100%;padding:5px 7px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+.q{margin:12px 0}.q>b{display:block;margin-bottom:4px}
+.f{display:grid;grid-template-columns:1fr 1fr;gap:6px;align-items:center;margin:5px 0}
+.badge{display:inline-block;font-size:11px;padding:0 6px;border-radius:9px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.badge.assumed{background:var(--warnbg);color:var(--warn);border-color:transparent;cursor:pointer}
+.badge.user,.badge.documented{background:var(--accbg);color:var(--ink);border-color:transparent}
+.badge.community-reported{background:var(--warnbg);color:var(--warn)}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+.scroll{overflow-x:auto}
+.bar{display:grid;grid-template-columns:190px 1fr 90px;gap:8px;align-items:center;margin:5px 0;font-size:13px}
+.track{background:var(--track);border-radius:0 4px 4px 0;height:12px;position:relative}
+.fill{background:var(--acc);height:100%;border-radius:0 4px 4px 0}
+.mark{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink)}
+.note{background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 10px;margin:8px 0}
+.err{background:var(--badbg);color:var(--bad);border-radius:8px;padding:8px 10px;margin:8px 0}
+pre{background:var(--track);padding:10px;border-radius:8px;overflow-x:auto;font-size:12.5px;white-space:pre-wrap}
+.big{font-size:22px;font-weight:650}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 10px}
+</style>
+</head>
+<body>
+<header>
+ <h1>Serving Stack Decision Tool</h1>
+ <span class="mute" id="ver"></span>
+ <span style="flex:1"></span>
+ <div class="row"><button id="expJson">Export JSON</button><button id="expMd">Export Markdown</button><button id="copyMd">Copy summary</button><button id="reset">Reset</button></div>
+</header>
+<main>
+ <section><div class="card"><label for="preset"><b>Start from a preset</b></label><select id="preset"></select><p class="mute" style="margin:4px 0 12px">Illustrative scenarios, not real data. Loading one replaces your entries.</p><div class="row" id="steps"></div><div id="form"></div><div class="row"><button id="prev">Back</button><button id="next">Next</button></div></div>
+ <p class="mute">Yellow <b>assumed</b> = default. Change the field, or click the badge to confirm it. Nothing leaves your browser.</p></section>
+ <section><div class="row" id="tabs" style="margin-bottom:10px"></div><div id="out"></div></section>
+</main>
+
+<script id="logic">
+"use strict";
+/* ---------- intake definition ---------- */
+const O=(...a)=>a.map(x=>Array.isArray(x)?x:[x,x]);
+const STEPS=[
+ {t:"Model",qs:[
+  {t:"1. Model shape",f:[
+   {id:"arch",l:"Architecture",d:"dense",o:O(["dense","Dense"],["moe","Mixture of experts"])},
+   {id:"total",l:"Total params (billions)",d:70,n:[0.1,5000]},
+   {id:"active",l:"Active params (billions)",d:70,n:[0.1,5000]},
+   {id:"weights",l:"Weights",d:"open",o:O(["open","Open / catalog model"],["private","Private or custom fine-tune"])}]},
+  {t:"2. Precision",f:[{id:"precision",l:"Target precision",d:"fp8",o:O(["bf16","BF16"],["fp8","FP8"],["fp4","FP4"],["int4","INT4 (AWQ/GPTQ)"])}]},
+  {t:"3. Modality and context",f:[
+   {id:"multimodal",l:"Vision / multimodal",d:"no",o:O("no","yes")},
+   {id:"context",l:"Max context (tokens)",d:32000,n:[512,10000000]}]}]},
+ {t:"Traffic",qs:[
+  {t:"4. Token shape",f:[
+   {id:"workload",l:"Dominant shape",d:"chat",o:O(["chat","General chat"],["rag","Prefill-heavy (RAG, summarise)"],["decode","Decode-heavy (reasoning, codegen)"],["agent","Multi-turn agents"])},
+   {id:"inTok",l:"Avg input tokens",d:2000,n:[1,2000000]},
+   {id:"outTok",l:"Avg output tokens",d:500,n:[1,200000]},
+   {id:"reuse",l:"Prefix reuse (% of input)",d:30,n:[0,99]}]},
+  {t:"5. Load",f:[
+   {id:"concurrency",l:"Concurrent requests (in flight)",d:64,n:[1,1000000]},
+   {id:"arrival",l:"Arrival pattern",d:"steady",o:O("steady","spiky")}]}]},
+ {t:"SLA",qs:[
+  {t:"6. Latency or throughput target",f:[
+   {id:"slaMode",l:"Goal",d:"interactive",o:O(["interactive","Interactive latency"],["batch","Offline batch throughput"])},
+   {id:"ttft",l:"TTFT target (ms)",d:1000,n:[10,600000]},
+   {id:"tps",l:"Per-user tokens/sec floor",d:20,n:[1,2000]}]}]},
+ {t:"Hardware",qs:[
+  {t:"7. Accelerator and topology",f:[
+   {id:"accel",l:"Accelerator",d:"h100",o:null},
+   {id:"devices",l:"Devices per node",d:8,n:[1,128]},
+   {id:"nodes",l:"Nodes available",d:1,n:[1,10000]},
+   {id:"interconnect",l:"Intra-node link",d:"nvlink",o:O(["nvlink","NVLink / Infinity Fabric / ICI"],["pcie","PCIe"])},
+   {id:"vramOv",l:"GB per device (0 = table value)",d:0,n:[0,2000]}]}]},
+ {t:"Operations",qs:[
+  {t:"8. Team maturity",f:[{id:"team",l:"We can operate",d:"single",o:O(["api","Managed APIs only"],["single","Servers / containers"],["k8s","Kubernetes"],["platform","K8s plus Ray / Dynamo / llm-d"])}]},
+  {t:"9. Features",f:[
+   {id:"coldstart",l:"Cold-start tolerance",d:"relaxed",o:O(["relaxed","Minutes are fine"],["strict","Must be seconds"])},
+   {id:"lora",l:"LoRA multi-tenancy",d:"none",o:O(["none","None"],["few","A few adapters"],["many","Many tenants"])},
+   {id:"structured",l:"Structured output / tools",d:"no",o:O("no","yes")}]},
+  {t:"10. Compliance",f:[{id:"compliance",l:"Data constraint",d:"none",o:O(["none","None special"],["residency","Data residency / region"],["airgap","On-prem or air-gapped only"])}]}]}
+];
+const FIELDS=STEPS.flatMap(s=>s.qs.flatMap(q=>q.f));
+const defaults=()=>Object.fromEntries(FIELDS.map(f=>[f.id,f.d]));
+
+/* ---------- decision engine (pure functions) ---------- */
+function test(c,x){if(c.any)return c.any.some(k=>test(k,x));const a=x[c.f],v=c.v;
+ return c.op==="eq"?a===v:c.op==="ne"?a!==v:c.op==="in"?v.includes(a):c.op==="gte"?a>=v:c.op==="lte"?a<=v:false;}
+const all=(cs,x)=>cs.every(c=>test(c,x));
+
+function physics(a,R){
+ const h=R.hardware[a.accel],P=R.physics,vram=a.vramOv||h.vram,devices=a.devices*a.nodes;
+ const active=a.arch==="moe"?Math.min(a.active,a.total):a.total;
+ const weightsGB=a.total*P.bytesPerParam[a.precision]+(a.multimodal==="yes"?P.multimodalOverheadGB:0);
+ const kvDtype=(a.precision!=="bf16"&&h.fp8)?"fp8":"bf16";
+ const kvBytes=131072*Math.pow(active/8,0.42)*P.kvBytesFactor[kvDtype];
+ /* replica = smallest power-of-2 device group that fits weights with 25% left for KV */
+ let group=1;while(group<devices&&group*vram*P.usableVram<weightsGB*1.25)group*=2;
+ group=Math.min(group,devices);
+ /* widen the group (within one node) until a single stream can meet the tokens/sec floor */
+ const speed=g=>h.bw*1e12*g*(g===1?1:(a.interconnect==="nvlink"?0.8:0.5))*P.decodeBwEfficiency/(Math.min(a.total,active*(a.arch==="moe"?3:1))*1e9*P.bytesPerParam[a.precision]+Math.min(a.context,a.inTok+a.outTok/2)*131072*Math.pow(active/8,0.42)*(a.precision!=="bf16"&&h.fp8?P.kvBytesFactor.fp8:1));
+ const need=a.slaMode==="batch"?1:a.tps;
+ let wide=group;while(speed(wide)<need&&wide*2<=Math.min(a.devices,devices))wide*=2;
+ if(speed(wide)>=need)group=wide;
+ const fits=weightsGB<devices*vram*P.usableVram*0.98;
+ const replicasAvail=Math.max(1,Math.floor(devices/group));
+ const kvRoomGB=Math.max(0,(group*vram*P.usableVram-weightsGB)*replicasAvail);
+ const peak=a.arrival==="spiky"?P.spikyPeakFactor:1;
+ const seqTokens=Math.min(a.context,a.inTok*(1-a.reuse/100)+a.outTok);
+ const kvPerSeqGB=Math.max(1,seqTokens)*kvBytes/1e9;
+ const kvWall=Math.floor(kvRoomGB/kvPerSeqGB/peak);
+ /* decode: one step reads weights once per replica plus each sequence's KV.
+    Multi-device groups scale bandwidth with a parallel efficiency. */
+ const parEff=group===1?1:(a.interconnect==="nvlink"?0.8:0.5);
+ const bw=h.bw*1e12*group*parEff*P.decodeBwEfficiency;
+ const liveW=Math.min(a.total,active*(a.arch==="moe"?3:1))*1e9*P.bytesPerParam[a.precision];
+ const ctxRead=Math.min(a.context,a.inTok+a.outTok/2)*kvBytes;
+ const floor=a.slaMode==="batch"?1:a.tps;
+ const perReplica=Math.max(0,Math.floor((bw/floor-liveW)/ctxRead));
+ const decodeWall=Math.floor(perReplica*replicasAvail/peak);
+ /* prefill: arrival rate from Little's law */
+ const compute=h.tflops*1e12*group*parEff*P.prefillEfficiency*(a.precision==="fp8"&&h.fp8?1.6:a.precision==="fp4"&&h.fp4?2.4:1);
+ const uncached=a.inTok*(1-a.reuse/100);
+ const prefillS=2*active*1e9*uncached/compute;
+ const reqS=a.outTok/floor+(a.slaMode==="batch"?prefillS:a.ttft/1000);
+ const prefillWall=Math.floor(0.7*reqS*replicasAvail/prefillS/peak);
+ const singleTtftMs=prefillS*1000;
+ const walls=[
+  {k:"prefill",label:"Compute-bound prefill",max:prefillWall},
+  {k:"decode",label:"Memory-bandwidth-bound decode",max:decodeWall},
+  {k:"kv",label:"KV-capacity-bound",max:kvWall}].sort((p,q)=>p.max-q.max);
+ let first=walls[0];
+ const ttftMiss=a.slaMode!=="batch"&&singleTtftMs>a.ttft;
+ if(ttftMiss)first=walls.find(w=>w.k==="prefill");
+ const minWall=Math.min(...walls.map(w=>w.max));
+ const replicas=minWall>0?Math.max(1,Math.ceil(a.concurrency/(minWall/replicasAvail))):replicasAvail+1;
+ return{h,vram,devices,active,weightsGB,kvDtype,kvBytes,group,fits,replicasAvail,kvRoomGB,walls,first,ttftMiss,singleTtftMs,replicasNeeded:replicas,short:a.concurrency>minWall,minWall};
+}
+
+function evaluate(a,R){
+ const p=physics(a,R);
+ const x={...a,replicas:Math.min(p.replicasNeeded,p.replicasAvail),devices:a.devices,nvidia:p.h.family==="nvidia"||(a.accel==="consumer"),fp4hw:p.h.fp4,fitsMem:p.fits};
+ const w={};for(const k in R.criteria)w[k]=R.criteria[k].w;
+ for(const r of R.weightRules)if(all(r.if,x))for(const k in r.add)w[k]=Math.max(0,w[k]+r.add[k]);
+ const tw=Object.values(w).reduce((s,v)=>s+v,0);
+ const res=Object.entries(R.engines).map(([id,e])=>{
+  const elim=R.hard.filter(r=>r.engine===id&&all(r.if,x)).map(r=>r.why);
+  if(id!=="api"&&!p.fits)elim.push(`Model does not fit: ~${Math.round(p.weightsGB)} GB of weights vs ${p.devices} x ${p.vram} GB. Quantize, add devices, or pick a smaller model.`);
+  const parts=Object.keys(w).map(k=>({k,label:R.criteria[k].label,w:w[k]/tw,s:e.scores[k],pts:w[k]/tw*e.scores[k]*10}));
+  const adj=R.adjust.filter(r=>r.engine===id&&all(r.if,x));
+  const score=Math.max(0,Math.min(100,parts.reduce((s,q)=>s+q.pts,0)+adj.reduce((s,r)=>s+r.pts,0)));
+  return{id,...e,parts,adj,elim,score};
+ }).sort((m,n)=>(m.elim.length>0)-(n.elim.length>0)||n.score-m.score);
+ const ok=res.filter(r=>!r.elim.length);
+ /* top reasons: criteria where this engine differs most from the field, weighted */
+ const avg={};for(const k in w)avg[k]=res.reduce((s,r)=>s+r.scores[k],0)/res.length;
+ for(const r of res){
+  const diff=r.parts.map(q=>({...q,d:q.w*(q.s-avg[q.k])*10})).sort((m,n)=>Math.abs(n.d)-Math.abs(m.d));
+  const why=r.adj.map(j=>`${j.pts>0?"+":""}${j.pts} pts: ${j.why}`);
+  for(const q of diff){if(why.length>=3)break;why.push(`${q.d>=0?"Helps":"Hurts"}: ${q.label} (${q.s}/10)${r.reasons[q.k]?" - "+r.reasons[q.k]:""}`);}
+  r.why=why;
+ }
+ const best=ok[0]||null,second=ok[1]||null;
+ const tossUp=!!(best&&second&&(best.score-second.score)/best.score*100<=R.meta.tossUpPct);
+ return{a,p,w,res,best,second,tossUp};
+}
+
+function tiebreaker(e){const a=e.a,n=[e.best.id,e.second.id];
+ if(n.includes("api"))return "who carries the pager: if you cannot staff on-call for GPUs, take the API; if data must stay in your boundary or volume is high and steady, self-host.";
+ if(a.accel==="mi300x")return "which engine runs your exact model cleanly on ROCm today; test that first.";
+ if(a.reuse>=50||a.workload==="agent")return "measured cache hit rate and TTFT on your own traffic (SGLang's radix tree vs vLLM's prefix caching).";
+ if(n.includes("trtllm"))return "whether a benchmark on your model shows a speed gain large enough to pay for NVIDIA lock-in and extra tuning.";
+ return "day-one support for your model and your team's familiarity; run both on a replayed traffic sample.";}
+
+function parallelism(e){const{a,p}=e,out=[];
+ if(p.group===1)out.push(`1 device per replica, data-parallel x${p.replicasAvail}`);
+ else{
+  const perNode=a.devices;
+  if(p.group>perNode){out.push(a.interconnect==="nvlink"?`Tensor parallel x${perNode} within a node, pipeline or expert parallel across ${Math.ceil(p.group/perNode)} nodes`:`Pipeline parallel across ${Math.ceil(p.group/perNode)} nodes (avoid tensor parallel over slow links)`);}
+  else out.push(`Tensor parallel x${p.group} per replica`);
+  if(a.arch==="moe"&&p.group>=4)out.push("with expert parallel + data-parallel attention");
+  if(p.replicasAvail>1)out.push(`, ${p.replicasAvail} replicas`);
+ }
+ return out.join(" ").replace(" ,",",");}
+
+function orchestration(e){const{a,p,best}=e,why=[];
+ if(!best)return{name:"n/a",why};
+ if(best.id==="api")return{name:"API gateway with retries, rate-limit handling and a second provider fallback",why:["Keeps lock-in and outage exposure visible. No inference orchestrator needed."]};
+ if(best.id==="llamacpp")return{name:"None (llama-server or Ollama behind a simple proxy)",why:["Orchestrators add overhead with no bottleneck to solve at this footprint."]};
+ const multi=p.replicasAvail>1,reuse=a.reuse>=30||a.workload==="agent";
+ const pd=a.slaMode==="interactive"&&a.inTok>=8000&&(a.nodes>=2||a.devices>=8)&&p.replicasAvail>=2&&a.ttft<=2000&&["k8s","platform"].includes(a.team);
+ let name="No orchestrator: single replica";
+ if(multi){
+  if(a.team==="single"){name=reuse?"Load balancer with prefix/session-affinity hashing":"Plain least-outstanding-requests load balancer";why.push(reuse?"KV-capacity and prefill: round-robin scatters shared prefixes across replicas, so hit rate drops and prefill is recomputed.":"Compute: no meaningful prefix locality to preserve. Round-robin still struggles when request lengths vary widely.");}
+  else{
+   const eng=best.id==="trtllm"?"NVIDIA Dynamo":a.team==="platform"&&a.nodes>=2?"llm-d or NVIDIA Dynamo":"llm-d (Gateway API Inference Extension)";
+   if(reuse||pd){name=`${eng} with KV-cache-aware routing`;why.push("Prefill and KV capacity: routing to the replica that already holds the prefix avoids recomputing and duplicating KV.");}
+   else{name="KServe or Ray Serve with least-load routing";why.push("Decode/KV queueing: balance on queue depth and KV usage; round-robin fails on uneven output lengths.");}
+  }
+ }
+ if(pd){name+=" + disaggregated prefill/decode";why.push("Prefill vs decode interference: long prompts stall token streams; separate pools protect both TTFT and ITL. Needs a fast KV transfer path.");}
+ return{name,why,pd};}
+
+function precisionText(e){const{a,p}=e;const s={bf16:"BF16",fp8:"FP8",fp4:"FP4",int4:"INT4 (AWQ/GPTQ)"}[a.precision];
+ let note="";if(a.precision==="fp8"&&!p.h.fp8)note=" (this accelerator has no native FP8 math here: expect memory savings only, or use BF16/INT4)";
+ return `${s} weights, ${p.kvDtype.toUpperCase()} KV cache${note}`;}
+
+function blueprint(e){const{a,p,best}=e;const on=[],avoid=[],cmd=[];if(!best)return{on,avoid,cmd:""};
+ const prefix=a.reuse>0,long=a.inTok>=4000,tp=Math.min(p.group,a.devices);
+ const specOK=a.slaMode==="interactive"&&p.first.k!=="kv"&&a.concurrency/p.replicasAvail<=64&&a.outTok>=200;
+ const mtp=a.arch==="moe";
+ if(best.id==="api"){
+  on.push("Prompt/prefix caching if offered; keep shared system prompt byte-identical at the start","Streaming; set max output tokens","Batch endpoint for offline work","Contract: region, retention, model-deprecation notice, rate limits");
+  if(a.structured==="yes")on.push("Native structured output / tool calling, validated on your side");
+  avoid.push("Vendor-only features you cannot replace","Assuming quoted latency holds at your peak: load-test it");
+  return{on,avoid,cmd:""};}
+ if(p.kvDtype==="fp8"&&best.id!=="llamacpp")on.push("KV-cache FP8: halves KV bytes (KV capacity); check output quality");
+ if(specOK)on.push(`Speculative decoding (${mtp?"MTP if the model ships MTP heads, else ":""}EAGLE-3, or a small draft model): cuts per-user latency on bandwidth-bound decode`);
+ else avoid.push("Speculative decoding: at this load/shape the extra KV and verification work can cost throughput");
+ if(prefix)on.push("Prefix caching: skips recomputing shared tokens (compute-bound prefill, KV capacity)");
+ if(long)on.push("Chunked prefill: stops long prompts stalling token streams (ITL)");
+ if(a.precision==="int4")avoid.push("INT4 without an accuracy evaluation on your own tasks");
+ if(a.interconnect==="pcie"&&p.group>1)avoid.push("Large tensor-parallel degree over PCIe (communication-bound)");
+ avoid.push("Setting max context far above what you use (wastes KV capacity)","Copying flags from blog posts written for older versions");
+ if(best.id==="vllm"){
+  cmd.push("vllm serve <model>",`--max-model-len ${a.context}`);
+  if(tp>1)cmd.push(`--tensor-parallel-size ${tp}`);
+  if(p.replicasAvail>1&&a.team==="single")cmd.push(`--data-parallel-size ${Math.max(1,Math.floor(a.devices/tp))}`);
+  if(a.arch==="moe"&&tp>=4)cmd.push("# MoE: consider --enable-expert-parallel with data parallel instead of tensor parallel");
+  if(prefix)cmd.push("--enable-prefix-caching");if(long)cmd.push("--enable-chunked-prefill");
+  if(p.kvDtype==="fp8")cmd.push("--kv-cache-dtype fp8");
+  if(a.precision!=="bf16")cmd.push("# precision: serve a matching pre-quantized checkpoint (or see --quantization)");
+  if(specOK)cmd.push(`--speculative-config '{"method":"${mtp?"mtp":"eagle3"}"${mtp?"":',"model":"<draft>"'},"num_speculative_tokens":3}'`);
+  if(a.lora!=="none")cmd.push(`--enable-lora --max-loras ${a.lora==="many"?16:4}`);
+  if(a.structured==="yes")cmd.push("--enable-auto-tool-choice --tool-call-parser <parser>");
+ }else if(best.id==="sglang"){
+  cmd.push("sglang serve --model-path <model>",`--context-length ${a.context}   # unverified flag`);
+  if(tp>1)cmd.push(`--tp-size ${tp}`);
+  if(long)cmd.push("--chunked-prefill-size 8192   # tune; -1 disables");
+  if(p.kvDtype==="fp8")cmd.push("--kv-cache-dtype fp8_e4m3");
+  if(a.precision==="fp8")cmd.push("--quantization fp8");
+  if(prefix)cmd.push("# radix prefix cache: keep enabled (on by default per docs summary; unverified)");
+  if(specOK)cmd.push("--speculative-algorithm EAGLE3   # value list unverified; MTP naming differs");
+  if(a.lora!=="none")cmd.push("--enable-lora --max-loras-per-batch 8   # unverified");
+  if(a.structured==="yes")cmd.push("--tool-call-parser auto   # unverified");
+  if(orchestration(e).pd)cmd.push("--disaggregation-mode prefill|decode --disaggregation-transfer-backend mooncake|nixl");
+ }else if(best.id==="trtllm"){
+  cmd.push("trtllm-serve <model>");if(tp>1)cmd.push(`--tp_size ${tp}`);
+  cmd.push("--config config.yaml","","# config.yaml");
+  if(long)cmd.push("enable_chunked_prefill: true");
+  if(p.kvDtype==="fp8")cmd.push("kv_cache_config:","  dtype: fp8");
+  if(specOK)cmd.push("speculative_config:",`  decoding_type: ${mtp?"MTP":"Eagle3"}   # plus model paths per docs`);
+ }else if(best.id==="llamacpp"){
+  cmd.push("llama-server -m <model.gguf>",`-c ${Math.min(a.context*Math.min(a.concurrency,8),131072)}   # total context shared across slots (unverified)`,`--parallel ${Math.min(a.concurrency,8)}   # unverified`);
+  if(specOK)cmd.push("--spec-type draft-eagle3 -md <draft.gguf>   # or draft-mtp / ngram-mod");
+  on.push("Q4-class GGUF quantization to fit memory (decode reads fewer bytes)");
+ }
+ return{on,avoid,cmd:cmd.join(best.id==="trtllm"?"\n":" \\\n  ")};}
+
+function justification(e){const{a,p,best}=e;if(!best)return "No candidate survives the hard constraints; see the ranking for what to change.";
+ if(!p.fits)return `The first wall is capacity: about ${Math.round(p.weightsGB)} GB of weights does not fit on ${p.devices} x ${p.vram} GB. ${best.id==="api"?"A managed API is what remains if the provider offers this model; the other routes are quantization or more hardware.":best.name+" only works after quantizing or adding hardware."}`;
+ const bn={prefill:"compute-bound prefill",decode:"memory-bandwidth-bound decode",kv:"KV-capacity-bound memory"}[p.first.k];
+ const solve={api:"moves that limit onto a provider so your team carries no GPU capacity planning",vllm:"addresses it with paged KV blocks, prefix caching and chunked prefill across the widest hardware and model range",sglang:"addresses it with radix-tree KV reuse and strong batching and MoE paths",trtllm:"addresses it with NVIDIA-tuned kernels and low-precision paths, at the cost of lock-in",llamacpp:"keeps the footprint small; it does not remove the limit, so it suits only light load"}[best.id];
+ return `The first wall for this workload is ${bn}${p.ttftMiss?" (one uncached prompt already exceeds the TTFT target)":""}. ${best.name} ${solve}.`;}
+
+function switchWhen(e){const{best,second}=e;if(!second)return[];
+ const m={vllm:"Switch to vLLM if you need broader model/hardware support, many LoRA adapters, or your model lands there first.",
+ sglang:"Switch to SGLang if prefix reuse is high (agents, shared system prompts) or you serve large MoE and measure better TTFT or throughput.",
+ trtllm:"Switch to TensorRT-LLM if you are committed to NVIDIA, run a stable model at high volume, and your own benchmark shows a worthwhile gain.",
+ llamacpp:"Switch to llama.cpp/Ollama if load drops to a few users, or it must run on CPU, laptop or edge devices.",
+ api:"Switch to a managed API if load is small or spiky, or nobody can own GPU operations, and data rules allow it.",tgi:""};
+ return[m[second.id],`Re-run the tool if the winning margin (${(best.score-second.score).toFixed(1)} pts) is within your uncertainty about any assumed input.`];}
+
+function changers(e){const{a,p}=e,c=[];
+ if(a.team!=="api")c.push("Team cannot operate GPUs: managed API rises.");else c.push("Team can run containers or Kubernetes: self-hosted engines rise.");
+ if(a.compliance!=="airgap")c.push("Air-gapped requirement: managed API is eliminated.");
+ if(a.reuse<50)c.push("Prefix reuse above 50%: SGLang and cache-aware routing gain.");
+ if(p.h.family==="nvidia")c.push("Non-NVIDIA hardware: TensorRT-LLM is eliminated.");
+ c.push("New engine release or your own benchmark: edit the scores in the rule table.");return c;}
+
+const WRONG=[
+ "Your model uses unusual attention (MLA, sliding-window, hybrid state-space): the KV-size estimate can be off by several times.",
+ "Performance hinges on kernel-level details for one model on one GPU. Only a benchmark settles that.",
+ "Traffic has a long tail (a few huge prompts) that averages hide.",
+ "You care about cost per token: no prices are modeled.",
+ "Reasoning or agent traces have very different lengths per step than your averages.",
+ "Multimodal load is dominated by the vision encoder (video, high-resolution images): only a flat memory overhead is modeled.",
+ "Large MoE with expert parallel across nodes: network effects are not modeled.",
+ "You use training-time or RL rollouts, embeddings, rerankers or diffusion: out of scope.",
+ "The rule table is stale. Check the last-verified date."];
+
+function questions(e,touched){
+ const q=[["concurrency","How many requests are in flight at peak? It moves every capacity wall."],
+  ["accel","Which accelerator will you actually get (and how many)? It changes eligibility and all three walls."],
+  ["ttft","What TTFT do users tolerate at p95? It decides chunked prefill and disaggregation."],
+  ["tps","What per-user tokens/sec floor matters? It sets the decode wall."],
+  ["reuse","What share of input tokens repeats across requests? It decides prefix caching and routing."],
+  ["compliance","May prompts leave your boundary? It can eliminate the managed option."]];
+ return q.filter(([id])=>!touched.has(id)).slice(0,3).map(z=>z[1]);}
+
+const fmtWall=n=>n>1e6?">1M":String(n);
+function markdown(e,touched,R){const b=e.best,o=orchestration(e),bp=blueprint(e);
+ const L=["# Serving stack recommendation","",`Rules ${R.meta.rulesVersion}, last verified ${R.meta.lastVerified}. Scores are author's judgment, not benchmarks.`,""];
+ if(b){L.push(`**Engine:** ${b.name} (${b.version})${e.tossUp?` - toss-up with ${e.second.name}`:""}`,`**Orchestration:** ${o.name}`);
+  if(b.id!=="api")L.push(`**Parallelism:** ${parallelism(e)}`,`**Precision:** ${precisionText(e)}`);
+  L.push("",justification(e),"");if(e.tossUp)L.push(`Tiebreaker: ${tiebreaker(e)}`,"");
+  L.push(`Main risk: ${b.risk}`,`Lock-in: ${b.lock}`,"");
+ }else L.push(justification(e),"");
+ L.push("## Capacity walls (rough estimate, max concurrent requests)",...e.p.walls.map(w=>`- ${w.label}: ${fmtWall(w.max)}`),"","## Ranking",...e.res.map(r=>`- ${r.name}: ${r.elim.length?"eliminated - "+r.elim[0]:r.score.toFixed(1)}`),"");
+ if(bp.cmd)L.push("## Config sketch (verify against current docs: "+b.docs+")","```",bp.cmd,"```","");
+ L.push("## Assumptions (not confirmed by user)",...FIELDS.filter(f=>!touched.has(f.id)).map(f=>`- ${f.l}: ${e.a[f.id]}`));
+ const q=questions(e,touched);if(q.length)L.push("","## Open questions",...q.map(x=>"- "+x));
+ return L.join("\n");}
+</script>
+
+<script id="ui">
+"use strict";
+if(typeof document!=="undefined"){
+let R=JSON.parse(document.getElementById("rules").textContent);
+let preset="",fromPreset=new Set();
+let A=defaults(),touched=new Set(),step=0,tab="Verdict",E;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ul=a=>"<ul>"+a.map(x=>`<li>${esc(x)}</li>`).join("")+"</ul>";
+const table=(h,rows)=>`<div class="scroll"><table><tr>${h.map(x=>`<th>${x}</th>`).join("")}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</table></div>`;
+const card=(t,b)=>`<div class="card"><h2>${t}</h2>${b}</div>`;
+const badge=id=>touched.has(id)?'<span class="badge user">yours</span>':`<span class="badge assumed" data-confirm="${id}" role="button" tabindex="0" title="Click to confirm">${fromPreset.has(id)?"preset":"assumed"}</span>`;
+function applyPreset(k){const P=(R.presets||{})[k];preset=P?k:"";A=defaults();touched.clear();fromPreset=new Set();
+ if(P)for(const[id,v]of Object.entries(P.set)){A[id]=v;fromPreset.add(id);}
+ renderForm();renderOut();}
+
+function renderForm(){
+ $("preset").innerHTML='<option value="">Defaults (no preset)</option>'+[...new Set(Object.values(R.presets||{}).map(v=>v.group||"Other"))].sort().map(g=>`<optgroup label="${esc(g)}">${Object.entries(R.presets).filter(([,v])=>(v.group||"Other")===g).map(([k,v])=>`<option value="${esc(k)}" ${k===preset?"selected":""}>${esc(v.label)}</option>`).join("")}</optgroup>`).join("");
+ $("steps").innerHTML=STEPS.map((s,i)=>`<button data-step="${i}" class="${i===step?"on":""}">${s.t}</button>`).join("");
+ $("form").innerHTML=STEPS[step].qs.map(q=>`<div class="q"><b>${q.t}</b>${q.f.map(f=>{
+  const opts=f.id==="accel"?Object.entries(R.hardware).map(([k,h])=>[k,h.label]):f.o;
+  const ctl=opts?`<select id="i_${f.id}" data-id="${f.id}">${opts.map(([v,l])=>`<option value="${v}" ${A[f.id]===v?"selected":""}>${esc(l)}</option>`).join("")}</select>`
+   :`<input id="i_${f.id}" data-id="${f.id}" type="number" min="${f.n[0]}" max="${f.n[1]}" step="any" value="${A[f.id]}">`;
+  return `<div class="f"><label for="i_${f.id}">${f.l} <span id="b_${f.id}">${badge(f.id)}</span></label>${ctl}</div>`;}).join("")}</div>`).join("");
+ $("prev").disabled=step===0;$("next").disabled=step===STEPS.length-1;}
+
+function wallsChart(){const{p,a}=E,top=Math.max(a.concurrency*3,Math.min(...p.walls.map(w=>w.max))*3,10);
+ return p.walls.map(w=>`<div class="bar" title="${esc(w.label)}: about ${fmtWall(w.max)} concurrent requests; you have ${a.concurrency}"><span>${w.label}${w.k===p.first.k?" <b>(first)</b>":""}</span><div class="track"><div class="fill" style="width:${Math.min(100,w.max/top*100)}%"></div><div class="mark" style="left:${Math.min(99.5,a.concurrency/top*100)}%"></div></div><span>${fmtWall(w.max)}${w.max>top?" →":""}${w.max<a.concurrency?" ⚠ short":""}</span></div>`).join("")+
+ `<p class="mute">Bar = estimated max concurrent requests before that limit binds on the available hardware. Vertical line = your load (${a.concurrency}). Order-of-magnitude estimate, not a benchmark.</p>`;}
+
+const views={
+Verdict(){const{a,p,best:b,second:s}=E;let h="";
+ if(!b)return card("No viable stack",`<div class="err">${esc(justification(E))}</div>`+E.res.map(r=>`<p><b>${r.name}</b>: ${r.elim.map(esc).join(" ")}</p>`).join(""));
+ const o=orchestration(E);
+ const near=()=>E.res.slice(2).filter(r=>!r.elim.length&&(b.score-r.score)/b.score*100<=R.meta.tossUpPct).map(r=>r.name);
+ let v=`<div class="big">${E.tossUp?`Toss-up: ${b.name} or ${s.name}`:b.name}</div>`;
+ if(E.tossUp)v+=`<div class="note">Within ${R.meta.tossUpPct}% (${b.score.toFixed(1)} vs ${s.score.toFixed(1)}). Tiebreaker: ${esc(tiebreaker(E))} Details below assume ${b.name}.${near().length?` Also within ${R.meta.tossUpPct}%: ${near().join(", ")}.`:""}</div>`;
+ v+=`<div class="kv"><b>Engine</b><span>${b.name} <span class="mute">${b.version}</span></span><b>Parallelism</b><span>${b.id==="api"?"Provider-managed":esc(parallelism(E))}</span><b>Precision</b><span>${b.id==="api"?"Provider-chosen; ask which quantization is served":esc(precisionText(E))}</span><b>Routing</b><span>${esc(o.name)}</span></div><p>${esc(justification(E))}</p>`;
+ if(o.why.length)v+=`<p class="mute">${o.why.map(esc).join(" ")}</p>`;
+ v+=`<p><b>Main downside:</b> ${esc(b.risk)} <b>Lock-in:</b> ${esc(b.lock)}</p>`;
+ if(b.id!=="api"&&p.fits){if(p.short)v+=`<div class="note">Estimated capacity is about ${fmtWall(p.minWall)} concurrent requests, below your ${a.concurrency}. You need roughly ${p.replicasNeeded} replicas of ${p.group} device(s); you have ${p.replicasAvail}. Add hardware, quantize, or relax the SLA.</div>`;
+  if(p.ttftMiss)v+=`<div class="note">One uncached prompt takes about ${Math.round(p.singleTtftMs)} ms of prefill, above the ${a.ttft} ms TTFT target.</div>`;}
+ h+=card("The verdict",v);
+ h+=card("Where it hits a wall",(b.id==="api"?"<p class='mute'>Shown for the hardware entered, as a comparison: with an API these limits are the provider's.</p>":"")+wallsChart());
+ const q=questions(E,touched);if(q.length)h+=card("Questions that could change this",`<p class="mute">The baseline above stands on defaults for these.</p>`+ul(q));
+ return h;},
+Assumptions(){const{p}=E;
+ const rows=f=>FIELDS.filter(f).map(f=>[f.l,esc(E.a[f.id]),badge(f.id)]);
+ return card("Your inputs",table(["Input","Value","Source"],rows(f=>touched.has(f.id))))+
+ card("Not confirmed (defaults or preset)",table(["Input","Value","Source"],rows(f=>!touched.has(f.id))))+
+ card("Inferred by the model",table(["Quantity","Estimate"],[["Weight memory",`${Math.round(p.weightsGB)} GB`],["KV bytes per token (heuristic)",`${Math.round(p.kvBytes/1024)} KiB (${p.kvDtype})`],["Devices per replica",p.group],["Replicas available / needed",`${p.replicasAvail} / ${p.replicasNeeded}`],["KV memory available",`${Math.round(p.kvRoomGB)} GB`],["Prefill time, one uncached prompt",`${Math.round(p.singleTtftMs)} ms (no queueing)`],["Accelerator (approx.)",`${p.vram} GB, ${p.h.bw} TB/s, ${p.h.tflops} TFLOPs`]]))+
+ card("Bottleneck diagnosis",wallsChart()+table(["Limit","Max concurrent","What relieves it"],p.walls.map(w=>[w.label,fmtWall(w.max),{prefill:"Prefix caching, more compute, disaggregated prefill",decode:"Lower precision, speculative decoding, more bandwidth/devices, larger batches within ITL floor",kv:"FP8 KV, shorter context, prefix sharing, more VRAM"}[w.k]])));},
+Blueprint(){const b=E.best;if(!b)return card("Configuration blueprint","No viable stack.");const bp=blueprint(E);
+ return card("Configuration blueprint: "+b.name,`<p>Written against <b>${b.version}</b>. Flag names change between versions: <a href="${b.docs}" target="_blank" rel="noopener">verify against current docs</a>.</p><h3>Enable</h3>${ul(bp.on.length?bp.on:["Defaults are reasonable here"])}<h3>Avoid</h3>${ul(bp.avoid)}${bp.cmd?`<h3>Launch sketch (not tested; placeholders in &lt;&gt;)</h3><pre>${esc(bp.cmd)}</pre>`:""}`);},
+Compare(){const{best:b,second:s}=E;if(!s)return card("Runner-up","Only one (or no) candidate survives the hard constraints.");
+ const rows=b.parts.map((q,i)=>({l:q.label,w:q.w,x:q.s,y:s.parts[i].s})).filter(r=>r.w>0).sort((m,n)=>n.w-m.w).map(r=>[r.l,(r.w*100).toFixed(0)+"%",r.x,r.y]);
+ for(const k in b.traits)rows.push([k,"",esc(b.traits[k]),esc(s.traits[k])]);
+ rows.push(["<b>Total (incl. adjustments)</b>","",`<b>${b.score.toFixed(1)}</b>`,`<b>${s.score.toFixed(1)}</b>`],["Version","",b.version,s.version],["Lock-in","",esc(b.lock),esc(s.lock)],["Main risk","",esc(b.risk),esc(s.risk)]);
+ return card(`${b.name} vs ${s.name}`,table(["Criterion","Weight",b.name,s.name],rows)+"<h3>When to switch</h3>"+ul(switchWhen(E)));},
+Ranking(){return card("Fit-score ranking",`<p class="mute">0-100, weighted author's judgment. Differences under ${R.meta.tossUpPct}% are noise.</p>`+E.res.map(r=>r.elim.length?`<div class="bar"><span>${r.name}</span><span class="mute">eliminated</span><span></span></div>`:`<div class="bar" title="${r.score.toFixed(1)} of 100"><span>${r.name}</span><div class="track"><div class="fill" style="width:${r.score}%"></div></div><span>${r.score.toFixed(1)}</span></div>`).join(""))+
+ E.res.map(r=>card(r.name,(r.elim.length?`<div class="err">Eliminated: ${r.elim.map(esc).join(" ")}</div>`:ul(r.why))+`<p><b>Main risk:</b> ${esc(r.risk)}</p><details><summary>Score breakdown</summary>${table(["Criterion","Score /10","Weight","Points"],r.parts.filter(q=>q.w>0).sort((m,n)=>n.pts-m.pts).map(q=>[q.label,q.s,(q.w*100).toFixed(0)+"%",q.pts.toFixed(1)]).concat(r.adj.map(j=>[esc(j.why),"","adjustment",j.pts])))}</details>`)).join("")+
+ card("What would change this recommendation",ul(changers(E)));},
+Evidence(){return card("Evidence",`<p>Last verified <b>${R.meta.lastVerified}</b>. "Opened" means the page was fetched on that date (parts of long pages may be unread). "Not re-opened" links are cited from background knowledge: check them. Engine-score reasons without a row here are author's judgment.</p>`+table(["Topic","Claim","Source","Date","Confidence","Checked"],R.evidence.map(v=>[esc(v.topic),esc(v.claim),v.url?`<a href="${esc(v.url)}" target="_blank" rel="noopener">link</a>`:"none",esc(v.date),`<span class="badge ${esc(v.tag.split(" ")[0])}">${esc(v.tag)}</span>`,v.read?"opened":"not re-opened"])))+
+ card("Every score and rule (author's judgment)",table(["Engine",...Object.values(R.criteria).map(c=>c.label),"Docs"],Object.values(R.engines).map(e=>[e.name,...Object.keys(R.criteria).map(k=>e.scores[k]),`<a href="${e.docs}" target="_blank" rel="noopener">docs</a>`]))+"<h3>Eliminations and adjustments</h3>"+table(["Engine","Effect","Reason","Confidence"],R.hard.map(r=>[r.engine,"eliminate",esc(r.why),r.engine==="tgi"?"documented":"author's judgment"]).concat(R.adjust.map(r=>[r.engine,(r.pts>0?"+":"")+r.pts,esc(r.why),"author's judgment"]))));},
+"Limits"(){return card("This tool is wrong when...",ul(WRONG));},
+"Edit rules"(){return card("Rule table",`<p class="mute">Edits apply to this session only. To keep them, paste into the <code>rules</code> block at the top of the HTML file.</p><textarea id="rt" rows="24" spellcheck="false">${esc(JSON.stringify(R,null,1))}</textarea><div class="row"><button id="apply">Apply</button><span id="rmsg"></span></div>`);}
+};
+
+function renderOut(){
+ $("tabs").innerHTML=Object.keys(views).map(t=>`<button data-tab="${t}" class="${t===tab?"on":""}">${t}</button>`).join("");
+ try{E=evaluate(A,R);$("out").innerHTML=views[tab]();}catch(err){$("out").innerHTML=`<div class="err">Rule table error: ${esc(err.message)}</div>`+(tab==="Edit rules"?views[tab]():"");}
+ $("ver").textContent=`rules ${R.meta.rulesVersion} · last verified ${R.meta.lastVerified}`;}
+
+function setField(el){const f=FIELDS.find(z=>z.id===el.dataset.id);let v=el.value;
+ if(f.n){v=parseFloat(v);if(!isFinite(v))return;v=Math.min(f.n[1],Math.max(f.n[0],v));}
+ A[f.id]=v;touched.add(f.id);
+ if(f.id==="total"&&A.arch==="dense"){A.active=v;}
+ if(tab!=="Edit rules")renderOut();
+ $("b_"+f.id).innerHTML=badge(f.id);}
+$("preset").addEventListener("change",ev=>applyPreset(ev.target.value));
+$("form").addEventListener("input",ev=>ev.target.dataset.id&&setField(ev.target));
+$("form").addEventListener("change",ev=>{if(ev.target.dataset.id){setField(ev.target);renderForm();}});
+document.addEventListener("click",ev=>{const t=ev.target,d=t.dataset;
+ if(d.step){step=+d.step;renderForm();}
+ else if(d.tab){tab=d.tab;renderOut();}
+ else if(d.confirm){ev.preventDefault();touched.add(d.confirm);renderForm();renderOut();}
+ else if(t.id==="prev"){step--;renderForm();}
+ else if(t.id==="next"){step++;renderForm();}
+ else if(t.id==="reset"){step=0;applyPreset("");}
+ else if(t.id==="apply"){try{const n=JSON.parse($("rt").value);evaluate(A,n);if(!n.hardware[A.accel])throw new Error("selected accelerator missing");R=n;renderForm();renderOut();$("rmsg").textContent="Applied.";}catch(e){$("rmsg").textContent="Not applied: "+e.message;}}
+ else if(t.id==="expJson")save("serving-stack.json",JSON.stringify(exportObj(),null,2),"application/json");
+ else if(t.id==="expMd")save("serving-stack.md",summary(),"text/markdown");
+ else if(t.id==="copyMd"){const m=summary();(navigator.clipboard?navigator.clipboard.writeText(m):Promise.reject()).then(()=>t.textContent="Copied").catch(()=>save("serving-stack.md",m,"text/markdown"));setTimeout(()=>t.textContent="Copy summary",1500);}
+});
+document.addEventListener("keydown",ev=>{if(ev.key==="Enter"&&ev.target.dataset.confirm)ev.target.click();});
+function summary(){const m=markdown(E,touched,R);return preset?m.replace("# Serving stack recommendation",`# Serving stack recommendation\n\nStarted from illustrative preset: ${R.presets[preset].label}`):m;}
+function exportObj(){return{exportedAt:new Date().toISOString(),rules:R.meta,preset:preset?R.presets[preset].label:null,answers:Object.fromEntries([...touched].map(k=>[k,A[k]])),assumptions:Object.fromEntries(FIELDS.filter(f=>!touched.has(f.id)).map(f=>[f.id,A[f.id]])),
+ results:{verdict:E.best&&{engine:E.best.name,tossUpWith:E.tossUp?E.second.name:null,parallelism:parallelism(E),precision:precisionText(E),orchestration:orchestration(E).name,justification:justification(E)},walls:E.p.walls,config:blueprint(E),ranking:E.res.map(r=>({engine:r.name,score:+r.score.toFixed(1),eliminated:r.elim,reasons:r.why,risk:r.risk})),openQuestions:questions(E,touched)}};}
+function save(name,text,type){const u=URL.createObjectURL(new Blob([text],{type})),l=document.createElement("a");l.href=u;l.download=name;document.body.appendChild(l);l.click();l.remove();setTimeout(()=>URL.revokeObjectURL(u),1000);}
+renderForm();renderOut();
+}
+</script>
+</body>
+</html>

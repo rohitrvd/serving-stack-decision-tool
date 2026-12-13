@@ -1,0 +1,18 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Local tooling
+.claude/
+.env
+.env.*
+node_modules/
+
+# Exports from the tool (they can contain your workload details)
+serving-stack*.json
+serving-stack.md
+serving-stack (*).md
